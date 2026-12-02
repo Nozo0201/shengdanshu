@@ -35,12 +35,19 @@
     const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.1, 100);
     camera.position.set(0, 3.35, 10.6);
 
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    renderer.setSize(innerWidth, innerHeight);
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.22;
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.22;
+    } catch {
+      // Use a fresh canvas since a failed WebGL initialization may lock the context type.
+      const fallbackCanvas = canvas.cloneNode();
+      canvas.replaceWith(fallbackCanvas);
+      renderer = makeCanvasRenderer(fallbackCanvas);
+    }
+    const display = document.querySelector('#scene');
 
     const tree = new THREE.Group();
     scene.add(tree);
@@ -178,8 +185,8 @@
 
     // 拖动旋转、滚轮缩放；松开后带一点惯性，随后继续慢速自转。
     let dragging = false, lastX = 0, lastY = 0, velocity = 0;
-    canvas.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId); });
-    canvas.addEventListener('pointermove', (e) => {
+    display.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; display.setPointerCapture(e.pointerId); });
+    display.addEventListener('pointermove', (e) => {
       if (!dragging) return;
       const dx = e.clientX - lastX, dy = e.clientY - lastY;
       tree.rotation.y += dx * 0.008;
@@ -188,9 +195,81 @@
       lastX = e.clientX; lastY = e.clientY;
     });
     const release = () => { dragging = false; };
-    canvas.addEventListener('pointerup', release);
-    canvas.addEventListener('pointercancel', release);
-    canvas.addEventListener('wheel', (e) => { camera.position.z = THREE.MathUtils.clamp(camera.position.z + e.deltaY * 0.006, 6.6, 15); }, { passive: true });
+    display.addEventListener('pointerup', release);
+    display.addEventListener('pointercancel', release);
+    display.addEventListener('wheel', (e) => { camera.position.z = THREE.MathUtils.clamp(camera.position.z + e.deltaY * 0.006, 6.6, 15); }, { passive: true });
+
+    function makeCanvasRenderer(surface) {
+      const context = surface.getContext('2d', { alpha: false });
+      const projected = new THREE.Vector3();
+      const transform = new THREE.Matrix4();
+      const colors = new WeakMap();
+
+      function drawPoints(points, step, size, opacity) {
+        const { position, aColor, aSize, aPhase } = points.geometry.attributes;
+        if (aColor && !colors.has(points)) {
+          const tint = new THREE.Color();
+          colors.set(points, Array.from({ length: aColor.count }, (_, i) =>
+            tint.fromBufferAttribute(aColor, i).getStyle()
+          ));
+        }
+        const palette = colors.get(points);
+        const time = points.material.uniforms?.uTime.value ?? 0;
+        const { width, height } = surface;
+        transform.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        transform.multiply(points.matrixWorld);
+        for (let i = 0; i < position.count; i += step) {
+          projected.fromBufferAttribute(position, i).applyMatrix4(transform);
+          if (Math.abs(projected.x) > 1 || Math.abs(projected.y) > 1 || Math.abs(projected.z) > 1) continue;
+          const pulse = aPhase ? 0.7 + 0.3 * Math.sin(time * 1.7 + aPhase.getX(i)) : 1;
+          const extent = size * (aSize?.getX(i) ?? 1) * pulse;
+          const x = (1 + projected.x) * width / 2;
+          const y = (1 - projected.y) * height / 2;
+          context.globalAlpha = opacity * pulse;
+          context.fillStyle = palette?.[i] ?? '#fff4ff';
+          context.fillRect(x - extent / 2, y - extent / 2, extent, extent);
+        }
+      }
+
+      return {
+        setPixelRatio() {},
+        setSize(width, height) {
+          surface.width = width;
+          surface.height = height;
+        },
+        render() {
+          scene.updateMatrixWorld();
+          camera.updateMatrixWorld();
+          context.globalCompositeOperation = 'source-over';
+          context.globalAlpha = 1;
+          context.fillStyle = '#050408';
+          context.fillRect(0, 0, surface.width, surface.height);
+          context.globalCompositeOperation = 'lighter';
+          drawPoints(snow, 2, 1.6, 0.35);
+          drawPoints(dust, 4, 0.85, 0.35);
+          drawPoints(canopy, 3, 1.35, 0.42);
+          drawPoints(spiral, 3, 1.45, 0.6);
+
+          star.getWorldPosition(projected).project(camera);
+          const x = (1 + projected.x) * surface.width / 2;
+          const y = (1 - projected.y) * surface.height / 2;
+          const radius = Math.max(8, surface.height * 0.028 * 10.6 / camera.position.z);
+          context.globalAlpha = glow.material.opacity;
+          context.drawImage(glowTextureCanvas, x - radius * 2, y - radius * 2, radius * 4, radius * 4);
+          context.globalCompositeOperation = 'source-over';
+          context.globalAlpha = 1;
+          context.fillStyle = '#fff1bd';
+          context.beginPath();
+          starShape.getPoints().forEach((point, index) => {
+            const px = x + point.x * radius / 0.22;
+            const py = y - point.y * radius / 0.22;
+            if (index === 0) context.moveTo(px, py);
+            else context.lineTo(px, py);
+          });
+          context.fill();
+        }
+      };
+    }
 
     const clock = new THREE.Clock();
     function animate() {
@@ -213,16 +292,20 @@
       snow.geometry.attributes.position.needsUpdate = true;
       star.rotation.y = Math.sin(time * .6) * .12;
       glow.material.opacity = .78 + .22 * Math.sin(time * 2.0);
+      camera.lookAt(0, 0, 0);
       renderer.render(scene, camera);
     }
-    animate();
-
-    addEventListener('resize', () => {
+    function resize() {
       camera.aspect = innerWidth / innerHeight;
+      const halfAngle = THREE.MathUtils.degToRad(19);
+      camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(halfAngle) / Math.min(1, camera.aspect / 0.6)));
       camera.updateProjectionMatrix();
-      renderer.setSize(innerWidth, innerHeight);
       renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    });
+      renderer.setSize(innerWidth, innerHeight);
+    }
+    addEventListener('resize', resize);
+    resize();
+    animate();
   </script>
 </body>
 </html>
